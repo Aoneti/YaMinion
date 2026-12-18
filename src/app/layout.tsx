@@ -3,8 +3,8 @@ import type { ReactNode } from "react";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "YaMinion — редакторская среда",
-  description: "Локальный RSS-архив, читалка и ручные AI-инструменты для редакции.",
+  title: "YaMinion — помощник редакции",
+  description: "Локальный архив новостей, удобная читалка и инструменты для подготовки редакционных черновиков.",
   applicationName: "YaMinion",
 };
 

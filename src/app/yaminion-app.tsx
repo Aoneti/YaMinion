@@ -3,29 +3,48 @@
 import {
   Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bookmark, Check, CheckCheck, ChevronDown, ChevronLeft,
   ChevronRight, CircleAlert, CircleCheck, Clipboard, Clock3, CloudDownload, Copy, ExternalLink, FileText,
-  Filter, Heart, Inbox, LoaderCircle, Menu, Newspaper, Plus, RefreshCw, RotateCcw, Search, Send, Settings2,
+  Heart, Inbox, LoaderCircle, Menu, Newspaper, Plus, RefreshCw, RotateCcw, Search, Send, Settings2,
   Sparkles, Trash2, Upload, X, Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import Mascot, { type MascotState } from "@/components/mascot";
 
 type Section = "news" | "digest" | "drafts" | "sources" | "settings";
 type FilterKind = "all" | "unread" | "read" | "saved";
 type Source = { id: string; name: string; url: string; siteUrl?: string; format: string; enabled: boolean; articleCount: number; unreadCount: number; lastSuccessAt?: string | null; lastAttemptAt?: string | null; lastError?: string | null; nextOlderPage?: string | null; oldestPublishedAt?: string | null; latestPublishedAt?: string | null };
 type Article = { id: string; title: string; url: string; guid?: string | null; excerpt: string; contentText?: string; contentHtml?: string; author?: string | null; imageUrl?: string | null; extractionStatus: string; extractionMessage?: string | null; publishedAt?: string | null; fetchedAt: string; readAt?: string | null; savedAt?: string | null; sources: Array<{ id: string; name: string; url?: string }> };
 type Draft = { id: string; type: "x" | "telegram" | "digest"; articleId?: string | null; articleTitle: string; sourceUrl: string; periodLabel?: string | null; text: string; originalText: string; provider: string; model: string; manuallyEdited: boolean; warnings: string[]; articleIds: string[]; createdAt: string; updatedAt: string };
-type Settings = { provider: string; model: string; xLimit: number; telegramPreferences: string; timezone: string; autoMarkRead: boolean; cleanupEnabled: boolean; retentionDays: number; groqConfigured: boolean; groqKeyMask: string };
+type Settings = { provider: string; model: string; xLimit: number; telegramPreferences: string; timezone: string; autoMarkRead: boolean; cleanupEnabled: boolean; retentionDays: number; groqConfigured: boolean; groqKeyMask: string; groqKeySource: "file" | "environment" | "none"; groqLocalKeyConfigured: boolean; groqEnvironmentConfigured: boolean; groqEnvFallbackConfigured: boolean };
+type GroqModelOption = { id: string; name: string; ownedBy?: string; active?: boolean; contextWindow?: number; maxCompletionTokens?: number };
 type Prompt = { content: string; isOverride: boolean; updatedAt: string | null };
 type DigestCandidate = { articleId: string; title: string; url: string; publishedAt: string | null; sourceNames: string[]; summary?: string; main_fact?: string; category?: string; location?: string; audience_impact?: string; importance_score?: number; urgency_score?: number; key_facts?: string[]; uncertainties?: string[] };
 type DigestPlan = { periodLabel: string; totalFound: number; eligible: number; processed: number; cacheHits: number; newAiRequests: number; excluded: Array<{ id: string; title: string; reason: string }>; coverage: { from: string | null; to: string | null }; warning: string; recommended: DigestCandidate[]; model: string };
 
 const API = "/api/yaminion/";
+type ApiFailureDetails = Record<string, string | number>;
+class ApiRequestError extends Error {
+  code?: string;
+  details?: ApiFailureDetails;
+  constructor(message: string, code?: string, details?: ApiFailureDetails) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.code = code;
+    this.details = details;
+  }
+}
 async function request<T>(slug: string, options: { method?: string; body?: unknown; query?: Record<string, string | number | undefined>; signal?: AbortSignal } = {}): Promise<T> {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(options.query || {})) if (value !== undefined && value !== "") params.set(key, String(value));
   const url = `${API}${slug}${params.size ? `?${params.toString()}` : ""}`;
-  const response = await fetch(url, { method: options.method || "GET", headers: options.body === undefined ? undefined : { "Content-Type": "application/json" }, body: options.body === undefined ? undefined : JSON.stringify(options.body), signal: options.signal, cache: "no-store" });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Запрос завершился с ошибкой (${response.status}).`);
+  let response: Response;
+  try {
+    response = await fetch(url, { method: options.method || "GET", headers: options.body === undefined ? undefined : { "Content-Type": "application/json" }, body: options.body === undefined ? undefined : JSON.stringify(options.body), signal: options.signal, cache: "no-store" });
+  } catch {
+    if (options.signal?.aborted) throw new ApiRequestError("Запрос отменён.", "cancelled");
+    throw new ApiRequestError("Не удалось связаться с сервером YaMinion. Проверьте подключение и повторите запрос.", "network_error");
+  }
+  const data = await response.json().catch(() => ({})) as { error?: string; code?: string; details?: ApiFailureDetails };
+  if (!response.ok) throw new ApiRequestError(data.error || `Запрос завершился с ошибкой (${response.status}).`, data.code, data.details);
   return data as T;
 }
 function graphemes(text: string) { const Segmenter = Intl.Segmenter; return Segmenter ? Array.from(new Segmenter("ru", { granularity: "grapheme" }).segment(text)).length : Array.from(text).length; }
@@ -47,7 +66,15 @@ function periodRange(period: string, timezone: string, customFrom: string, custo
   return { from: zonedDateTime(today, timezone), to: now.toISOString(), label: "Сегодня" };
 }
 function formatNumber(value: number) { return new Intl.NumberFormat("ru-RU").format(value); }
-function Toast({ message, onClose }: { message: string; onClose: () => void }) { useEffect(() => { const timer = setTimeout(onClose, 4500); return () => clearTimeout(timer); }, [message, onClose]); return <div className="toast" role="status"><CircleCheck size={17} /><span>{message}</span><button onClick={onClose} aria-label="Закрыть уведомление"><X size={15} /></button></div>; }
+function Toast({ message, onClose, details = [] }: { message: string; onClose: () => void; details?: string[] }) {
+  const isError = /не удалось|ошибка|не прошёл|не прошла|не выполнен|не выполнена|недоступ|не найден|превыш|исчерпан|отказал|отказал|запретил|отменён|не принял|не отвечает|нет соединения/i.test(message);
+  useEffect(() => { const timer = setTimeout(onClose, details.length ? 9000 : 5200); return () => clearTimeout(timer); }, [message, onClose, details.length]);
+  return <div className={`toast ${isError ? "toast-error" : ""}`} role={isError ? "alert" : "status"}>
+    {isError ? <CircleAlert size={18} /> : <CircleCheck size={18} />}
+    <div className="toast-copy"><span>{message}</span>{details.length > 0 && <details className="toast-details"><summary>Подробности Groq</summary><ul>{details.map((detail) => <li key={detail}>{detail}</li>)}</ul></details>}</div>
+    <button onClick={onClose} aria-label="Закрыть уведомление"><X size={16} /></button>
+  </div>;
+}
 function Button({ children, onClick, variant = "secondary", disabled, title, type = "button", className = "" }: { children: ReactNode; onClick?: () => void; variant?: "primary" | "secondary" | "quiet" | "danger"; disabled?: boolean; title?: string; type?: "button" | "submit"; className?: string }) { return <button type={type} title={title} onClick={onClick} disabled={disabled} className={`button button-${variant} ${className}`}>{children}</button>; }
 function StatusPill({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "pink" | "green" | "amber" | "red" }) { return <span className={`status-pill pill-${tone}`}>{children}</span>; }
 
@@ -56,7 +83,7 @@ export default function YaminionApp() {
   const [feeds, setFeeds] = useState<Source[]>([]);
   const [articles, setArticles] = useState<Article[]>([]);
   const [drafts, setDrafts] = useState<Draft[]>([]);
-  const [settings, setSettings] = useState<Settings>({ provider: "groq", model: "", xLimit: 280, telegramPreferences: "", timezone: "Europe/Moscow", autoMarkRead: false, cleanupEnabled: false, retentionDays: 365, groqConfigured: false, groqKeyMask: "" });
+  const [settings, setSettings] = useState<Settings>({ provider: "groq", model: "", xLimit: 280, telegramPreferences: "", timezone: "Europe/Moscow", autoMarkRead: false, cleanupEnabled: false, retentionDays: 365, groqConfigured: false, groqKeyMask: "", groqKeySource: "none", groqLocalKeyConfigured: false, groqEnvironmentConfigured: false, groqEnvFallbackConfigured: false });
   const [articleTotal, setArticleTotal] = useState(0);
   const [unreadTotal, setUnreadTotal] = useState(0);
   const [filter, setFilter] = useState<FilterKind>("all");
@@ -78,7 +105,11 @@ export default function YaminionApp() {
   const [allowExcerpt, setAllowExcerpt] = useState(false);
   const [activeDraft, setActiveDraft] = useState<Draft | null>(null);
   const [draftText, setDraftText] = useState("");
-  const [toast, setToast] = useState("");
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [toast, setToastValue] = useState("");
+  const [toastDetails, setToastDetails] = useState<string[]>([]);
+  const [mascotFeedback, setMascotFeedback] = useState<{ state: "success" | "error"; message: string } | null>(null);
+  const mascotTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [error, setError] = useState("");
   const [isMobileList, setIsMobileList] = useState(true);
   const [mobileNav, setMobileNav] = useState(false);
@@ -90,7 +121,7 @@ export default function YaminionApp() {
   const [editingFeedForm, setEditingFeedForm] = useState({ name: "", url: "" });
   const [lastRefresh, setLastRefresh] = useState("");
   const [bulkUndo, setBulkUndo] = useState<string[]>([]);
-  const [models, setModels] = useState<Array<{ id: string; name: string; ownedBy?: string }>>([]);
+  const [models, setModels] = useState<GroqModelOption[]>([]);
   const [modelInput, setModelInput] = useState("");
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
@@ -108,12 +139,32 @@ export default function YaminionApp() {
   const [digestPlan, setDigestPlan] = useState<DigestPlan | null>(null);
   const [digestSelected, setDigestSelected] = useState<string[]>([]);
   const [digestBusy, setDigestBusy] = useState(false);
+  const [digestStage, setDigestStage] = useState<"analysis" | "composition" | null>(null);
   const [digestDraft, setDigestDraft] = useState<Draft | null>(null);
   const [digestText, setDigestText] = useState("");
   const [digestCount, setDigestCount] = useState(0);
   const [digestAbort, setDigestAbort] = useState<AbortController | null>(null);
   const importRef = useRef<HTMLInputElement>(null);
   const articleRef = useRef<Article | null>(null);
+
+  function setToast(message: string) {
+    setToastValue(message);
+    setToastDetails([]);
+  }
+  function showRequestError(cause: unknown, fallback: string) {
+    const message = cause instanceof Error ? cause.message : fallback;
+    const details = cause instanceof ApiRequestError && cause.details
+      ? Object.entries(cause.details).map(([key, value]) => `${key}: ${value}`)
+      : [];
+    setToastValue(message);
+    setToastDetails(details);
+  }
+  function showMascotFeedback(state: "success" | "error", message: string) {
+    if (mascotTimer.current) clearTimeout(mascotTimer.current);
+    setMascotFeedback({ state, message });
+    mascotTimer.current = setTimeout(() => setMascotFeedback(null), 4200);
+  }
+  useEffect(() => () => { if (mascotTimer.current) clearTimeout(mascotTimer.current); }, []);
 
   const refreshCounts = useCallback(async () => {
     const [all, unread] = await Promise.all([
@@ -153,6 +204,7 @@ export default function YaminionApp() {
   const unreadHere = useMemo(() => articles.filter((article) => !article.readAt).length, [articles]);
 
   const loadSelected = useCallback(async (id: string) => {
+    if (activeDraft && draftText !== activeDraft.text && !window.confirm("В черновике есть несохранённые изменения. Открыть другую статью без сохранения?")) return;
     try {
       const response = await request<{ article: Article }>("article", { query: { id } });
       setSelectedArticle(response.article); articleRef.current = response.article; setReadMode("full"); setAllowExcerpt(false); setActiveDraft(null); setDraftText("");
@@ -162,8 +214,8 @@ export default function YaminionApp() {
         setArticles((current) => current.map((item) => item.id === id ? { ...item, readAt: new Date().toISOString() } : item)); void refreshCounts();
       }
       setIsMobileList(false);
-    } catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось открыть статью."); }
-  }, [settings.autoMarkRead, refreshCounts]);
+    } catch (cause) { showRequestError(cause, "Не удалось открыть статью."); }
+  }, [settings.autoMarkRead, refreshCounts, activeDraft, draftText]);
 
   const updateArticle = useCallback(async (id: string, patch: { read?: boolean; saved?: boolean }) => {
     try {
@@ -174,10 +226,14 @@ export default function YaminionApp() {
     } catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось сохранить статус."); }
   }, [refreshCounts]);
 
-  const closeArticle = useCallback(() => { setSelectedArticle(null); setIsMobileList(true); setActiveDraft(null); setDraftText(""); }, []);
+  const closeArticle = useCallback(() => {
+    if (activeDraft && draftText !== activeDraft.text && !window.confirm("В черновике есть несохранённые изменения. Закрыть редактор без сохранения?")) return;
+    setSelectedArticle(null); setIsMobileList(true); setActiveDraft(null); setDraftText("");
+  }, [activeDraft, draftText]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent | globalThis.KeyboardEvent) => {
-      const target = event.target as HTMLElement | null; if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (["INPUT", "TEXTAREA", "SELECT", "BUTTON", "A"].includes(target.tagName) || target.isContentEditable)) return;
       if (event.key === "Escape" && selectedArticle) { closeArticle(); return; }
       if (!selectedArticle || !["r", "R", "s", "S"].includes(event.key)) return;
       if (event.key.toLowerCase() === "r") { event.preventDefault(); void updateArticle(selectedArticle.id, { read: !selectedArticle.readAt }); }
@@ -187,43 +243,111 @@ export default function YaminionApp() {
   }, [selectedArticle, closeArticle, updateArticle]);
 
   async function refreshAll() {
-    if (refreshing) return; setRefreshing(true); setToast("");
+    if (refreshing) return;
+    setRefreshing(true);
+    setToast("");
     try {
       const result = await request<{ results: Array<{ name: string; ok: boolean; error?: string | null }>; added: number; failed: number }>("feeds-sync", { method: "POST", body: {} });
       const failures = result.results.filter((item) => !item.ok);
-      setToast(failures.length ? `Обновление завершено: новых ${result.added}, ошибок источников ${failures.length}. ${failures[0]?.name}: ${failures[0]?.error || "ошибка"}` : result.added ? `Ленты обновлены. Добавлено ${result.added} новых публикаций.` : "Ленты обновлены. Новых публикаций нет.");
-      setLastRefresh(new Date().toISOString()); await Promise.all([loadInitial(), fetchArticleList(false)]);
-    } catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось обновить ленты."); }
-    finally { setRefreshing(false); }
+      if (!result.results.length) {
+        setToast("Сначала добавьте RSS-источник.");
+      } else if (failures.length) {
+        setToast(`Добавлено новостей: ${result.added}. Не обновилось источников: ${failures.length}. ${failures[0]?.name}: ${failures[0]?.error || "проверьте источник"}`);
+        showMascotFeedback("error", "Не все источники обновились.");
+      } else {
+        setToast(result.added ? `Ленты обновлены. Новых публикаций: ${result.added}.` : "Ленты обновлены. Новых публикаций нет.");
+        showMascotFeedback("success", "Новости обновлены.");
+      }
+      setLastRefresh(new Date().toISOString());
+      await Promise.all([loadInitial(), fetchArticleList(false)]);
+    } catch (cause) {
+      showRequestError(cause, "Не удалось обновить ленты.");
+      showMascotFeedback("error", "Не удалось обновить новости.");
+    } finally {
+      setRefreshing(false);
+    }
   }
 
   async function extractFullText() {
-    if (!selectedArticle) return; setExtracting(true);
-    try { const result = await request<{ article: Article }>("article-extract", { method: "POST", body: { id: selectedArticle.id } }); setSelectedArticle(result.article); articleRef.current = result.article; setReadMode("full"); setToast("Полный текст сохранён в локальном архиве."); await fetchArticleList(false); }
-    catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось извлечь полный текст."); }
-    finally { setExtracting(false); }
+    if (!selectedArticle || extracting) return;
+    setExtracting(true);
+    try {
+      const result = await request<{ article: Article }>("article-extract", { method: "POST", body: { id: selectedArticle.id } });
+      setSelectedArticle(result.article);
+      articleRef.current = result.article;
+      setReadMode("full");
+      setToast("Полный текст загружен и сохранён в архиве.");
+      showMascotFeedback("success", "Полный текст готов.");
+      await fetchArticleList(false);
+    } catch (cause) {
+      showRequestError(cause, "Не удалось загрузить полный текст.");
+      showMascotFeedback("error", "Не удалось загрузить полный текст.");
+    } finally {
+      setExtracting(false);
+    }
   }
 
   async function generate(type: "x" | "telegram") {
-    if (!selectedArticle) return;
-    if (activeDraft?.manuallyEdited && !window.confirm("Этот черновик изменён вручную. Сгенерировать новый и переключить редактор? Текущие изменения останутся в разделе «Черновики».")) return;
-    const controller = new AbortController(); setAiAbort(controller); setGenerating(type); setError("");
+    if (!selectedArticle || generating) return;
+    const hasUnsavedText = Boolean(activeDraft && draftText !== activeDraft.text);
+    if ((activeDraft?.manuallyEdited || hasUnsavedText) && !window.confirm("В текущем черновике есть ручные правки. Новый результат откроется отдельно; несохранённые изменения будут потеряны. Продолжить?")) return;
+    const controller = new AbortController();
+    setAiAbort(controller);
+    setGenerating(type);
+    setError("");
     try {
       const result = await request<{ draft: Draft; text: string; charCount: number; limit: number | null; warnings: string[] }>("generate", { method: "POST", body: { articleId: selectedArticle.id, type, allowExcerpt }, signal: controller.signal });
-      setActiveDraft(result.draft); setDraftText(result.text); setDrafts((current) => [result.draft, ...current]); setToast(type === "x" && result.limit && result.charCount > result.limit ? "Черновик сохранён с предупреждением о лимите символов." : "Черновик создан и сохранён.");
-    } catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось выполнить генерацию."); }
-    finally { setGenerating(null); setAiAbort(null); }
+      setActiveDraft(result.draft);
+      setDraftText(result.text);
+      setDrafts((current) => [result.draft, ...current]);
+      setToast(type === "x" && result.limit && result.charCount > result.limit ? "Черновик сохранён, но превышает лимит X." : "Черновик создан и сохранён.");
+      showMascotFeedback("success", "Черновик готов. Проверьте факты и формулировки.");
+    } catch (cause) {
+      if (controller.signal.aborted) {
+        setToast("Запрос отменён. Черновик не сохранён.");
+      } else {
+        showRequestError(cause, "Не удалось подготовить публикацию.");
+        showMascotFeedback("error", "Не удалось подготовить публикацию.");
+      }
+    } finally {
+      setGenerating(null);
+      setAiAbort(null);
+    }
   }
 
   async function saveDraft(draft: Draft | null, text: string) {
-    if (!draft) return;
-    try { const result = await request<{ draft: Draft }>("draft", { method: "PATCH", body: { id: draft.id, text } }); setDrafts((current) => current.map((item) => item.id === draft.id ? result.draft : item)); setActiveDraft(result.draft); setDraftText(result.draft.text); if (draft.type === "digest") { setDigestDraft(result.draft); setDigestText(result.draft.text); } setToast("Изменения сохранены."); }
-    catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось сохранить черновик."); }
+    if (!draft || savingDraft) return;
+    setSavingDraft(true);
+    try {
+      const result = await request<{ draft: Draft }>("draft", { method: "PATCH", body: { id: draft.id, text } });
+      setDrafts((current) => current.map((item) => item.id === draft.id ? result.draft : item));
+      setActiveDraft(result.draft);
+      setDraftText(result.draft.text);
+      if (draft.type === "digest") { setDigestDraft(result.draft); setDigestText(result.draft.text); }
+      setToast("Изменения сохранены.");
+    } catch (cause) {
+      showRequestError(cause, "Не удалось сохранить черновик.");
+    } finally {
+      setSavingDraft(false);
+    }
   }
   async function resetDraft(draft: Draft | null) {
-    if (!draft) return; if (draft.manuallyEdited && !window.confirm("Вернуть исходный результат ИИ? Ручные изменения будут потеряны.")) return;
-    try { const result = await request<{ draft: Draft }>("draft", { method: "PATCH", body: { id: draft.id, reset: true } }); setDrafts((current) => current.map((item) => item.id === draft.id ? result.draft : item)); setActiveDraft(result.draft); setDraftText(result.draft.text); if (draft.type === "digest") { setDigestDraft(result.draft); setDigestText(result.draft.text); } }
-    catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось восстановить текст."); }
+    if (!draft || savingDraft) return;
+    const hasUnsavedLocal = (activeDraft?.id === draft.id && draftText !== draft.text) || (digestDraft?.id === draft.id && digestText !== draft.text);
+    if ((draft.manuallyEdited || hasUnsavedLocal) && !window.confirm("Вернуть исходный вариант ИИ? Ручные изменения будут потеряны.")) return;
+    setSavingDraft(true);
+    try {
+      const result = await request<{ draft: Draft }>("draft", { method: "PATCH", body: { id: draft.id, reset: true } });
+      setDrafts((current) => current.map((item) => item.id === draft.id ? result.draft : item));
+      setActiveDraft(result.draft);
+      setDraftText(result.draft.text);
+      if (draft.type === "digest") { setDigestDraft(result.draft); setDigestText(result.draft.text); }
+      setToast("Исходный вариант восстановлен.");
+    } catch (cause) {
+      showRequestError(cause, "Не удалось восстановить текст.");
+    } finally {
+      setSavingDraft(false);
+    }
   }
   async function copyText(text: string, withLink = false, url = "") {
     try { await navigator.clipboard.writeText(withLink && url ? `${text.trim()}\n\n${url}` : text); setToast(withLink ? "Текст со ссылкой скопирован." : "Текст скопирован."); }
@@ -273,17 +397,47 @@ export default function YaminionApp() {
   }
 
   async function loadModels() {
-    setError(""); try { const result = await request<{ models: Array<{ id: string; name: string; ownedBy?: string }> }>("groq-models"); setModels(result.models); if (!result.models.some((item) => item.id === modelInput) && !modelInput) setModelInput(""); setToast(`Получено моделей Groq: ${result.models.length}.`); }
-    catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось получить модели. Проверьте Groq API Key."); }
+    setError("");
+    try {
+      const result = await request<{ models: GroqModelOption[] }>("groq-models");
+      setModels(result.models);
+      setToast(`Активных моделей Groq: ${result.models.length}.`);
+    } catch (cause) {
+      showRequestError(cause, "Не удалось загрузить список моделей.");
+    }
   }
   async function saveSettings(patch: Partial<Settings> & { groqApiKey?: string; deleteGroqKey?: boolean }) {
-    try { const result = await request<{ settings: Settings }>("settings", { method: "PUT", body: patch }); setSettings(result.settings); setModelInput(result.settings.model || ""); setApiKeyInput(""); setToast("Настройки сохранены локально."); }
-    catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось сохранить настройки."); }
+    try {
+      const result = await request<{ settings: Settings }>("settings", { method: "PUT", body: patch });
+      setSettings(result.settings);
+      setModelInput(result.settings.model || "");
+      setApiKeyInput("");
+      if (patch.deleteGroqKey && result.settings.groqKeySource === "environment") {
+        setToast("Локальный ключ удалён. Продолжает использоваться GROQ_API_KEY из окружения.");
+      } else if (patch.deleteGroqKey) {
+        setToast("Локальный Groq-ключ удалён.");
+      } else if (patch.groqApiKey) {
+        setToast("Ключ сохранён на этом компьютере.");
+      } else if (patch.model !== undefined) {
+        setToast("Модель сохранена.");
+      } else {
+        setToast("Настройки сохранены.");
+      }
+    } catch (cause) {
+      showRequestError(cause, "Не удалось сохранить настройки.");
+    }
   }
   async function testGroq() {
-    setTestingGroq(true); try { const result = await request<{ ok: boolean; model: string; latencyMs: number }>("groq-test", { method: "POST", body: { model: modelInput || settings.model } }); setToast(`Groq отвечает: ${result.model}, ${result.latencyMs} мс.`); }
-    catch (cause) { setToast(cause instanceof Error ? cause.message : "Проверка подключения не прошла."); }
-    finally { setTestingGroq(false); }
+    if (!settings.groqConfigured || !modelInput.trim() || testingGroq) return;
+    setTestingGroq(true);
+    try {
+      const result = await request<{ ok: boolean; model: string; latencyMs: number }>("groq-test", { method: "POST", body: { model: modelInput.trim() } });
+      setToast(`Проверка прошла: ${result.model}, ${result.latencyMs} мс.`);
+    } catch (cause) {
+      showRequestError(cause, "Не удалось проверить подключение к выбранной модели.");
+    } finally {
+      setTestingGroq(false);
+    }
   }
   async function loadPrompts() {
     try { const result = await request<{ prompts: Record<string, Prompt> }>("prompts"); setPrompts(result.prompts); setPromptDraft(result.prompts[promptActive]?.content || ""); setPromptSaved(result.prompts[promptActive]?.content || ""); }
@@ -305,25 +459,63 @@ export default function YaminionApp() {
 
   const digestRange = useMemo(() => periodRange(period, settings.timezone || "Europe/Moscow", customFrom, customTo), [period, settings.timezone, customFrom, customTo]);
   useEffect(() => {
-    if (section !== "digest") return; let cancelled = false;
-    void request<{ total: number }>("articles", { query: { from: digestRange.from, to: digestRange.to, sourceId: digestSources.length === 1 ? digestSources[0] : undefined, limit: 1 } }).then((result) => { if (!cancelled) setDigestCount(result.total); }).catch(() => undefined);
+    if (section !== "digest") return;
+    let cancelled = false;
+    void request<{ total: number }>("articles", { query: { from: digestRange.from, to: digestRange.to, sourceIds: digestSources.length ? digestSources.join(",") : undefined, limit: 1 } }).then((result) => { if (!cancelled) setDigestCount(result.total); }).catch(() => undefined);
     return () => { cancelled = true; };
   }, [section, digestRange.from, digestRange.to, digestSources]);
   async function prepareDigest() {
     if (!settings.model) { setToast("Сначала выберите модель в настройках."); setSection("settings"); return; }
-    const controller = new AbortController(); setDigestAbort(controller); setDigestBusy(true); setDigestPlan(null); setDigestDraft(null); setDigestText("");
+    if (!settings.groqConfigured) { setToast("Сначала добавьте Groq API-ключ в настройках."); setSection("settings"); return; }
+    const controller = new AbortController();
+    setDigestAbort(controller);
+    setDigestBusy(true);
+    setDigestStage("analysis");
+    setDigestPlan(null);
+    setDigestDraft(null);
+    setDigestText("");
     try {
       const result = await request<DigestPlan>("digest-prepare", { method: "POST", body: { from: digestRange.from, to: digestRange.to, periodLabel: digestRange.label, sourceIds: digestSources, topN }, signal: controller.signal });
-      setDigestPlan(result); setDigestSelected(result.recommended.map((item) => item.articleId)); setToast(`Анализ завершён: ${result.processed} обработано, ${result.cacheHits} из кэша, ${result.newAiRequests} новых AI-запросов.`);
-    } catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось подготовить подборку."); }
-    finally { setDigestBusy(false); setDigestAbort(null); }
+      setDigestPlan(result);
+      setDigestSelected(result.recommended.map((item) => item.articleId));
+      setToast(`Подборка готова: ${result.processed} материалов, ${result.cacheHits} из сохранённых сводок, ${result.newAiRequests} запросов к модели.`);
+      showMascotFeedback("success", "Подборка готова. Проверьте список новостей.");
+    } catch (cause) {
+      if (controller.signal.aborted) setToast("Подготовка подборки отменена.");
+      else {
+        showRequestError(cause, "Не удалось подготовить подборку.");
+        showMascotFeedback("error", "Не удалось подготовить дайджест.");
+      }
+    } finally {
+      setDigestBusy(false);
+      setDigestStage(null);
+      setDigestAbort(null);
+    }
   }
   async function composeDigest() {
     if (!digestSelected.length) { setToast("Выберите хотя бы одну публикацию."); return; }
-    const controller = new AbortController(); setDigestAbort(controller); setDigestBusy(true);
-    try { const result = await request<{ draft: Draft; text: string; warnings: string[] }>("digest-compose", { method: "POST", body: { articleIds: digestSelected, topN, periodLabel: digestRange.label, from: digestRange.from, to: digestRange.to }, signal: controller.signal }); setDigestDraft(result.draft); setDigestText(result.text); setDrafts((current) => [result.draft, ...current]); setToast("Дайджест собран и сохранён в черновиках."); }
-    catch (cause) { setToast(cause instanceof Error ? cause.message : "Не удалось собрать дайджест."); }
-    finally { setDigestBusy(false); setDigestAbort(null); }
+    const controller = new AbortController();
+    setDigestAbort(controller);
+    setDigestBusy(true);
+    setDigestStage("composition");
+    try {
+      const result = await request<{ draft: Draft; text: string; warnings: string[] }>("digest-compose", { method: "POST", body: { articleIds: digestSelected, topN, periodLabel: digestRange.label, from: digestRange.from, to: digestRange.to }, signal: controller.signal });
+      setDigestDraft(result.draft);
+      setDigestText(result.text);
+      setDrafts((current) => [result.draft, ...current]);
+      setToast("Дайджест собран и сохранён в черновиках.");
+      showMascotFeedback("success", "Дайджест готов. Проверьте текст.");
+    } catch (cause) {
+      if (controller.signal.aborted) setToast("Сборка дайджеста отменена.");
+      else {
+        showRequestError(cause, "Не удалось собрать дайджест.");
+        showMascotFeedback("error", "Не удалось собрать дайджест.");
+      }
+    } finally {
+      setDigestBusy(false);
+      setDigestStage(null);
+      setDigestAbort(null);
+    }
   }
   function toggleDigestId(id: string) { setDigestSelected((current) => current.includes(id) ? current.filter((value) => value !== id) : [...current, id]); }
   function moveDigest(id: string, direction: -1 | 1) { setDigestSelected((current) => { const index = current.indexOf(id); const target = index + direction; if (index < 0 || target < 0 || target >= current.length) return current; const next = [...current]; [next[index], next[target]] = [next[target], next[index]]; return next; }); }
@@ -364,17 +556,16 @@ export default function YaminionApp() {
 
   return <div className="app-shell">
     <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`}>
-      <div className="brand"><div className="brand-mark"><span>Y</span><span className="brand-dot" /></div><div><div className="brand-name">YaMinion</div><div className="brand-caption">редакторская среда</div></div><button className="mobile-close" onClick={() => setMobileNav(false)} aria-label="Закрыть меню"><X size={18} /></button></div>
-      <div className="workspace-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
+      <div className="brand"><div className="brand-mark"><span>Y</span><span className="brand-dot" /></div><div><div className="brand-name">YaMinion</div><div className="brand-caption">Помощник редакции</div></div><button className="mobile-close" onClick={() => setMobileNav(false)} aria-label="Закрыть меню"><X size={18} /></button></div>
       <nav className="side-nav" aria-label="Основная навигация">{navItems.map(({ id, label, icon: Icon, count: badge }) => <button key={id} className={`nav-item ${section === id ? "nav-active" : ""}`} onClick={() => { setSection(id); setMobileNav(false); if (id !== "news") { setSelectedArticle(null); setIsMobileList(true); } }}><Icon size={18} strokeWidth={1.8} /><span>{label}</span>{typeof badge === "number" && badge > 0 && <span className={`nav-count ${id === "news" ? "count-pink" : ""}`}>{badge > 99 ? "99+" : badge}</span>}</button>)}</nav>
-      <div className="sidebar-bottom"><div className="local-status"><span className="local-dot" /><div><strong>Локальное хранилище</strong><span>данные остаются у вас</span></div></div><div className="sidebar-foot">YaMinion <span>•</span> редакционный помощник</div></div>
+      <div className="sidebar-bottom"><div className="local-status"><span className="local-dot" /><div><strong>Локальное хранилище</strong><span>данные остаются у вас</span></div></div></div>
     </aside>
     {mobileNav && <button className="mobile-scrim" aria-label="Закрыть меню" onClick={() => setMobileNav(false)} />}
 
     <main className="main-area">
       <header className="topbar">
         <button className="icon-button mobile-menu" onClick={() => setMobileNav(true)} aria-label="Открыть меню"><Menu size={20} /></button>
-        <div className="topbar-title"><div className="eyebrow">{section === "news" ? "РЕДАКЦИОННАЯ ЛЕНТА" : section === "digest" ? "ОБЗОР АРХИВА" : section === "drafts" ? "РАБОЧИЕ ТЕКСТЫ" : section === "sources" ? "УПРАВЛЕНИЕ ЛЕНТАМИ" : "ПАРАМЕТРЫ РАБОТЫ"}</div><h1>{navItems.find((item) => item.id === section)?.label}</h1></div>
+        <div className="topbar-title"><h1>{navItems.find((item) => item.id === section)?.label}</h1></div>
         {section === "news" && <div className="topbar-actions"><span className="unread-chip"><span className="unread-dot" />{formatNumber(unreadTotal)} непрочитано</span><Button variant="primary" onClick={() => void refreshAll()} disabled={refreshing}><RefreshCw size={16} className={refreshing ? "spin" : ""} />{refreshing ? "Обновляю…" : "Обновить"}</Button><span className="last-sync">{lastRefresh ? `Обновлено ${relativeDate(lastRefresh)}` : ""}</span></div>}
         {section !== "news" && <div className="topbar-actions"><span className="model-chip"><span className={`provider-dot ${settings.groqConfigured ? "provider-ready" : ""}`} />Groq {settings.model ? `· ${settings.model}` : "· модель не выбрана"}</span></div>}
       </header>
@@ -383,9 +574,9 @@ export default function YaminionApp() {
 
       {section === "news" && <div className={`news-workspace ${selectedArticle && !isMobileList ? "reader-open" : ""}`}>
         <section className={`feed-column ${selectedArticle && !isMobileList ? "mobile-hidden" : ""}`}>
-          <div className="feed-toolbar"><div className="search-field"><Search size={17} /><input value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder="Поиск в архиве" aria-label="Поиск по заголовкам и тексту" />{searchInput && <button onClick={() => setSearchInput("")} aria-label="Очистить поиск"><X size={15} /></button>}</div><button className="icon-button filter-toggle" title="Фильтры"><Filter size={17} /></button></div>
+          <div className="feed-toolbar"><label className="search-field"><Search size={17} aria-hidden="true" /><input value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder="Поиск в архиве" aria-label="Поиск по заголовкам и тексту" />{searchInput && <button type="button" onClick={() => setSearchInput("")} aria-label="Очистить поиск" title="Очистить поиск"><X size={15} /></button>}</label></div>
           <div className="filter-row">{(["all", "unread", "read", "saved"] as FilterKind[]).map((item) => <button key={item} className={`filter-chip ${filter === item ? "filter-selected" : ""}`} onClick={() => { setFilter(item); setPage(0); }}>{item === "all" ? "Все" : item === "unread" ? "Непрочитанные" : item === "read" ? "Прочитанные" : "Сохранённые"}{item === "unread" && unreadHere > 0 && <span>{unreadHere}</span>}</button>)}</div>
-          <div className="list-controls"><select value={sourceFilter} onChange={(event) => setSourceFilter(event.target.value)} aria-label="Фильтр по источнику"><option value="">Все источники</option>{feeds.map((feed) => <option key={feed.id} value={feed.id}>{feed.name}</option>)}</select><select value={dateFilter} onChange={(event) => setDateFilter(event.target.value)} aria-label="Период"><option value="all">Любой период</option><option value="today">Сегодня</option><option value="24h">Последние 24 часа</option><option value="week">Последние 7 дней</option></select><select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="Сортировка"><option value="newest">Сначала новые</option><option value="oldest">Сначала старые</option></select><button className="bulk-read" onClick={() => void markCurrentRead()} disabled={!unreadHere} title="Отметить прочитанными статьи в текущем фильтре"><CheckCheck size={15} />Прочитать в фильтре</button></div>
+          <div className="list-controls"><select value={sourceFilter} onChange={(event) => setSourceFilter(event.target.value)} aria-label="Фильтр по источнику"><option value="">Все источники</option>{feeds.map((feed) => <option key={feed.id} value={feed.id}>{feed.name}</option>)}</select><select value={dateFilter} onChange={(event) => setDateFilter(event.target.value)} aria-label="Период"><option value="all">Любой период</option><option value="today">Сегодня</option><option value="24h">Последние 24 часа</option><option value="week">Последние 7 дней</option></select><select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="Сортировка"><option value="newest">Сначала новые</option><option value="oldest">Сначала старые</option></select><button className="bulk-read" onClick={() => void markCurrentRead()} disabled={!unreadHere} aria-label="Отметить все прочитанными" title="Отметить все публикации текущей подборки прочитанными"><CheckCheck size={17} />Отметить все прочитанными</button></div>
           <div className="list-summary"><span>{search || sourceFilter ? `${formatNumber(articleTotal)} результатов` : `${formatNumber(articleTotal)} публикаций в архиве`}</span>{listLoading && <LoaderCircle size={14} className="spin muted" />}</div>
           {bulkUndo.length > 0 && <div className="undo-banner"><span>Изменено статусов: {bulkUndo.length}</span><button onClick={() => void undoBulk()}><RotateCcw size={13} />Отменить последнее действие</button></div>}
           <div className="article-list" aria-label="Список публикаций">

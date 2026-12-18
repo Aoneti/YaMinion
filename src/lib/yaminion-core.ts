@@ -367,79 +367,228 @@ export async function extractFullArticle(url: string, signal?: AbortSignal) {
   };
 }
 
-export type GroqModel = { id: string; name: string; ownedBy?: string; contextWindow?: number };
+export type GroqModel = {
+  id: string;
+  name: string;
+  ownedBy?: string;
+  active?: boolean;
+  contextWindow?: number;
+  maxCompletionTokens?: number;
+};
 
-export async function getGroqModels(apiKey: string): Promise<GroqModel[]> {
-  if (!apiKey.trim()) throw new Error("Сначала сохраните Groq API Key в настройках.");
-  const response = await fetch("https://api.groq.com/openai/v1/models", {
-    headers: { Authorization: `Bearer ${apiKey.trim()}` },
-    cache: "no-store",
-    signal: AbortSignal.timeout(12_000),
-  });
-  if (!response.ok) {
-    const message = response.status === 401 ? "Groq отклонил API Key. Проверьте ключ." : `Groq API вернул HTTP ${response.status} при запросе моделей.`;
-    throw new Error(message);
+export type GroqRateLimitInfo = {
+  retryAfterSeconds?: number;
+  requestLimit?: string;
+  requestRemaining?: string;
+  requestReset?: string;
+  tokenLimit?: string;
+  tokenRemaining?: string;
+  tokenReset?: string;
+  providerCode?: string;
+};
+
+export class GroqApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: GroqRateLimitInfo;
+
+  constructor(message: string, options: { status?: number; code?: string; details?: GroqRateLimitInfo } = {}) {
+    super(message);
+    this.name = "GroqApiError";
+    this.status = options.status ?? 502;
+    this.code = options.code ?? "provider_error";
+    this.details = options.details;
   }
-  const body = await response.json() as { data?: Array<Record<string, unknown>> };
-  return (body.data || []).map((model) => ({
-    id: String(model.id || ""),
-    name: String(model.name || model.id || ""),
-    ownedBy: typeof model.owned_by === "string" ? model.owned_by : undefined,
-    contextWindow: typeof model.context_window === "number" ? model.context_window : undefined,
-  })).filter((model) => model.id).sort((a, b) => a.id.localeCompare(b.id));
 }
 
-export async function groqComplete(options: {
+export type GroqJsonSchema = Record<string, unknown>;
+
+const strictJsonSchemaModels = new Set([
+  "openai/gpt-oss-20b",
+  "openai/gpt-oss-120b",
+  "qwen/qwen3.8-27b",
+  "meta-models/muse-spark-open",
+]);
+const bestEffortJsonSchemaModels = new Set([
+  ...strictJsonSchemaModels,
+  "openai/gpt-oss-safeguard-20b",
+]);
+
+export function groqResponseFormat(model: string, schemaName: string, schema: GroqJsonSchema) {
+  if (strictJsonSchemaModels.has(model)) {
+    return { type: "json_schema", json_schema: { name: schemaName, strict: true, schema } };
+  }
+  if (bestEffortJsonSchemaModels.has(model)) {
+    return { type: "json_schema", json_schema: { name: schemaName, strict: false, schema } };
+  }
+  return { type: "json_object" };
+}
+
+function rateLimitInfo(headers: Headers, providerCode?: string): GroqRateLimitInfo {
+  const retryValue = headers.get("retry-after");
+  let retryAfterSeconds: number | undefined;
+  if (retryValue) {
+    const seconds = Number(retryValue);
+    const dateSeconds = Date.parse(retryValue);
+    retryAfterSeconds = Number.isFinite(seconds)
+      ? Math.max(0, seconds)
+      : Number.isFinite(dateSeconds)
+        ? Math.max(0, (dateSeconds - Date.now()) / 1000)
+        : undefined;
+  }
+  return {
+    retryAfterSeconds,
+    requestLimit: headers.get("x-ratelimit-limit-requests") || undefined,
+    requestRemaining: headers.get("x-ratelimit-remaining-requests") || undefined,
+    requestReset: headers.get("x-ratelimit-reset-requests") || undefined,
+    tokenLimit: headers.get("x-ratelimit-limit-tokens") || undefined,
+    tokenRemaining: headers.get("x-ratelimit-remaining-tokens") || undefined,
+    tokenReset: headers.get("x-ratelimit-reset-tokens") || undefined,
+    providerCode: providerCode || undefined,
+  };
+}
+
+function errorFromGroqResponse(status: number, body: { error?: { message?: string; code?: string; type?: string } }, headers: Headers, model = "") {
+  const detail = `${body.error?.code || ""} ${body.error?.type || ""} ${body.error?.message || ""}`.toLowerCase();
+  const code = body.error?.code || body.error?.type || "http_error";
+  const details = rateLimitInfo(headers, code);
+  if (status === 401) return new GroqApiError("Groq не принял API-ключ. Проверьте ключ в настройках.", { status, code: "invalid_key", details });
+  if (status === 403) return new GroqApiError("У этого API-ключа нет доступа к выбранной модели.", { status, code: "access_denied", details });
+  if (status === 404) return new GroqApiError(model ? `Модель «${model}» не найдена или недоступна этому аккаунту.` : "Запрошенная модель не найдена.", { status, code: "model_not_found", details });
+  if (status === 429) {
+    const quota = /quota|billing|insufficient|credit/.test(detail);
+    const wait = details.retryAfterSeconds === undefined ? "" : ` Повторите примерно через ${Math.max(1, Math.ceil(details.retryAfterSeconds))} с.`;
+    return new GroqApiError(quota ? "Квота Groq исчерпана. Проверьте ограничения и баланс аккаунта." : `Groq временно ограничил число запросов.${wait}`, { status, code: quota ? "quota_exceeded" : "rate_limited", details });
+  }
+  if (status === 400) {
+    const unsupported = /unsupported|not supported|does not support|invalid parameter|unknown parameter/.test(detail);
+    return new GroqApiError(unsupported ? "Выбранная модель не поддерживает один из параметров запроса. Проверьте модель и повторите тест подключения." : "Groq не принял запрос. Проверьте выбранную модель и параметры генерации.", { status, code: unsupported ? "unsupported_parameter" : "invalid_request", details });
+  }
+  return new GroqApiError(`Groq API временно недоступен (HTTP ${status}). Попробуйте позже.`, { status: status >= 500 ? 503 : status, code: "provider_error", details });
+}
+
+function asModelNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+export async function getGroqModels(apiKey: string): Promise<GroqModel[]> {
+  if (!apiKey.trim()) throw new GroqApiError("Сначала добавьте Groq API-ключ в настройках.", { status: 400, code: "missing_key" });
+  let response: Response;
+  try {
+    response = await fetch("https://api.groq.com/openai/v1/models", {
+      headers: { Authorization: `Bearer ${apiKey.trim()}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(12_000),
+    });
+  } catch (error) {
+    const timeout = error instanceof Error && error.name === "TimeoutError";
+    throw new GroqApiError(timeout ? "Groq не ответил на запрос списка моделей за 12 секунд." : "Не удалось связаться с Groq. Проверьте подключение к интернету.", { status: timeout ? 504 : 503, code: timeout ? "timeout" : "network_error" });
+  }
+  const body = await response.json().catch(() => ({})) as { data?: Array<Record<string, unknown>>; error?: { message?: string; code?: string; type?: string } };
+  if (!response.ok) throw errorFromGroqResponse(response.status, body, response.headers);
+  if (!Array.isArray(body.data)) throw new GroqApiError("Groq вернул список моделей в неизвестном формате.", { status: 502, code: "invalid_models_response" });
+  return body.data.map((model) => ({
+    id: typeof model.id === "string" ? model.id : "",
+    name: String(model.name || model.display_name || model.id || ""),
+    ownedBy: typeof model.owned_by === "string" ? model.owned_by : undefined,
+    active: typeof model.active === "boolean" ? model.active : undefined,
+    contextWindow: asModelNumber(model.context_window),
+    maxCompletionTokens: asModelNumber(model.max_completion_tokens) ?? asModelNumber(model.max_output_tokens),
+  })).filter((model) => model.id && model.active !== false).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export type GenerateOptions = {
   apiKey: string;
   model: string;
   system: string;
   user: string;
   json?: boolean;
+  jsonSchema?: { name: string; schema: GroqJsonSchema };
   signal?: AbortSignal;
-  maxTokens?: number;
-}): Promise<{ content: string; usage: { inputTokens?: number; outputTokens?: number }; model: string }> {
-  if (!options.apiKey.trim()) throw new Error("Groq API Key не настроен. Добавьте его в настройках приложения.");
-  if (!options.model.trim()) throw new Error("Выберите модель Groq в настройках.");
+  maxCompletionTokens?: number;
+  modelMaxCompletionTokens?: number;
+};
+
+export async function groqComplete(options: GenerateOptions): Promise<{
+  content: string;
+  finishReason: string;
+  usage: { inputTokens?: number; outputTokens?: number };
+  model: string;
+  rateLimits: GroqRateLimitInfo;
+}> {
+  if (!options.apiKey.trim()) throw new GroqApiError("Groq API-ключ не настроен. Добавьте его в настройках.", { status: 400, code: "missing_key" });
+  if (!options.model.trim()) throw new GroqApiError("Выберите модель Groq в настройках.", { status: 400, code: "missing_model" });
+
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 90_000);
+  let timedOut = false;
+  const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 90_000);
   const abort = () => controller.abort();
   options.signal?.addEventListener("abort", abort, { once: true });
+
   try {
-    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${options.apiKey.trim()}`, "Content-Type": "application/json" },
-      cache: "no-store",
-      signal: controller.signal,
-      body: JSON.stringify({
-        model: options.model,
-        messages: [{ role: "system", content: options.system }, { role: "user", content: options.user }],
-        temperature: 0.3,
-        max_tokens: options.maxTokens || 2600,
-        ...(options.json ? { response_format: { type: "json_object" } } : {}),
-      }),
-    });
+    const requestedLimit = Math.max(1, Math.floor(options.maxCompletionTokens ?? 2600));
+    const modelLimit = options.modelMaxCompletionTokens;
+    const maxCompletionTokens = Math.max(1, Math.min(requestedLimit, modelLimit && modelLimit > 0 ? Math.floor(modelLimit) : requestedLimit));
+    const responseFormat = options.jsonSchema
+      ? groqResponseFormat(options.model, options.jsonSchema.name, options.jsonSchema.schema)
+      : options.json ? { type: "json_object" } : undefined;
+
+    let response: Response;
+    try {
+      response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${options.apiKey.trim()}`, "Content-Type": "application/json" },
+        cache: "no-store",
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: options.model,
+          messages: [{ role: "system", content: options.system }, { role: "user", content: options.user }],
+          temperature: 0.3,
+          max_completion_tokens: maxCompletionTokens,
+          ...(responseFormat ? { response_format: responseFormat } : {}),
+        }),
+      });
+    } catch (error) {
+      if (options.signal?.aborted) throw new GroqApiError("Запрос к Groq отменён.", { status: 499, code: "cancelled" });
+      if (timedOut) throw new GroqApiError("Groq не ответил за 90 секунд. Попробуйте ещё раз.", { status: 504, code: "timeout" });
+      throw new GroqApiError("Не удалось связаться с Groq. Проверьте подключение к интернету.", { status: 503, code: "network_error" });
+    }
+
     const body = await response.json().catch(() => ({})) as {
-      error?: { message?: string; code?: string };
+      error?: { message?: string; code?: string; type?: string };
       model?: string;
-      choices?: Array<{ message?: { content?: string | null }; finish_reason?: string }>;
+      choices?: Array<{ message?: { content?: string | null; refusal?: string | null }; finish_reason?: string | null }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     };
-    if (!response.ok) {
-      if (response.status === 401) throw new Error("Groq отклонил API Key (HTTP 401). Проверьте ключ в настройках.");
-      if (response.status === 403) throw new Error("У выбранного Groq API Key нет доступа к этой модели.");
-      if (response.status === 404) throw new Error(`Модель «${options.model}» недоступна. Автоматического переключения нет.`);
-      if (response.status === 429) throw new Error("Groq ограничил частоту запросов или исчерпана квота (HTTP 429). Подождите и повторите вручную.");
-      if (response.status === 400) throw new Error(body.error?.message || `Groq отклонил запрос (HTTP 400). Проверьте совместимость выбранной модели.`);
-      throw new Error(`Ошибка Groq API (HTTP ${response.status}). ${body.error?.message || "Попробуйте позже."}`);
-    }
+    if (!response.ok) throw errorFromGroqResponse(response.status, body, response.headers, options.model);
+
     const choice = body.choices?.[0];
-    const content = choice?.message?.content?.trim() || "";
-    if (!content) throw new Error(choice?.finish_reason === "length" ? "Ответ модели оборвался по лимиту токенов." : "Groq вернул пустой ответ.");
-    return { content, usage: { inputTokens: body.usage?.prompt_tokens, outputTokens: body.usage?.completion_tokens }, model: body.model || options.model };
+    const finishReason = choice?.finish_reason || "unknown";
+    const refusal = choice?.message?.refusal?.trim();
+    if (refusal || finishReason === "content_filter") {
+      throw new GroqApiError("Модель отказалась подготовить этот материал. Проверьте содержание и повторите запрос вручную.", { status: 422, code: "model_refusal", details: rateLimitInfo(response.headers) });
+    }
+    if (finishReason === "length") {
+      throw new GroqApiError("Ответ не поместился в лимит токенов и мог оборваться. Увеличьте доступный лимит или сократите исходный материал и повторите запрос.", { status: 422, code: "incomplete_response", details: rateLimitInfo(response.headers) });
+    }
+    if (!choice || !["stop", "unknown"].includes(finishReason)) {
+      throw new GroqApiError("Модель завершила ответ неожиданным образом. Черновик не сохранён.", { status: 422, code: "unexpected_finish_reason", details: rateLimitInfo(response.headers) });
+    }
+    const content = choice.message?.content?.trim() || "";
+    if (!content) throw new GroqApiError("Groq вернул пустой ответ. Черновик не сохранён.", { status: 502, code: "empty_response", details: rateLimitInfo(response.headers) });
+
+    return {
+      content,
+      finishReason,
+      usage: { inputTokens: body.usage?.prompt_tokens, outputTokens: body.usage?.completion_tokens },
+      model: body.model || options.model,
+      rateLimits: rateLimitInfo(response.headers),
+    };
   } catch (error) {
-    if (options.signal?.aborted) throw new Error("AI-операция отменена.");
-    if (controller.signal.aborted) throw new Error("Превышено время ожидания Groq API.");
-    throw error;
+    if (error instanceof GroqApiError) throw error;
+    if (options.signal?.aborted) throw new GroqApiError("Запрос к Groq отменён.", { status: 499, code: "cancelled" });
+    if (timedOut) throw new GroqApiError("Groq не ответил за 90 секунд. Попробуйте ещё раз.", { status: 504, code: "timeout" });
+    throw new GroqApiError("Не удалось обработать ответ Groq. Повторите запрос вручную.", { status: 502, code: "response_error" });
   } finally {
     clearTimeout(timeout);
     options.signal?.removeEventListener("abort", abort);
@@ -448,21 +597,17 @@ export async function groqComplete(options: {
 
 export function parseJsonResponse<T>(content: string): T {
   const cleaned = content.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
-  const first = cleaned.indexOf("{");
-  const last = cleaned.lastIndexOf("}");
-  if (first < 0 || last <= first) throw new Error("Модель вернула ответ не в формате JSON. Повторите операцию вручную.");
   try {
-    return JSON.parse(cleaned.slice(first, last + 1)) as T;
+    return JSON.parse(cleaned) as T;
   } catch {
-    throw new Error("Не удалось разобрать JSON-ответ модели.");
+    throw new Error("Ответ модели не является корректным JSON. Повторите операцию вручную.");
   }
 }
 
-export type GenerateOptions = { apiKey: string; model: string; system: string; user: string; json?: boolean; signal?: AbortSignal; maxTokens?: number };
 export type GenerateResult = Awaited<ReturnType<typeof groqComplete>>;
-export type ConnectionResult = { ok: true; model: string; latencyMs: number };
+export type ConnectionResult = { ok: true; model: string; latencyMs: number; rateLimits: GroqRateLimitInfo };
 
-/** Provider boundary for adding another OpenAI-compatible/local adapter later. */
+/** Единственная граница для явных запросов к Groq. */
 export interface AIProviderAdapter {
   getModels(apiKey: string): Promise<GroqModel[]>;
   testConnection(options: { apiKey: string; model: string; signal?: AbortSignal }): Promise<ConnectionResult>;
@@ -472,9 +617,23 @@ export interface AIProviderAdapter {
 export const groqProviderAdapter: AIProviderAdapter = {
   getModels: getGroqModels,
   async testConnection(options) {
+    const model = options.model.trim();
+    if (!model) throw new GroqApiError("Сначала выберите или укажите ID модели.", { status: 400, code: "missing_model" });
+    const models = await getGroqModels(options.apiKey);
+    const selected = models.find((item) => item.id === model);
+    if (!selected) throw new GroqApiError(`Модель «${model}» отсутствует в активном списке Groq или недоступна этому ключу.`, { status: 404, code: "model_unavailable" });
     const started = Date.now();
-    const result = await groqComplete({ ...options, system: "You are a connection test. Return exactly OK.", user: "Reply OK." });
-    return { ok: true, model: result.model, latencyMs: Date.now() - started };
+    const result = await groqComplete({
+      ...options,
+      system: "Это короткая проверка соединения. Ответь ровно одним словом: OK.",
+      user: "Ответь: OK",
+      maxCompletionTokens: 12,
+      modelMaxCompletionTokens: selected.maxCompletionTokens,
+    });
+    if (!/^ok\b/i.test(result.content.trim())) {
+      throw new GroqApiError("Модель ответила на тестовый запрос, но проверка ответа не пройдена.", { status: 502, code: "test_response_invalid", details: result.rateLimits });
+    }
+    return { ok: true, model: result.model, latencyMs: Date.now() - started, rateLimits: result.rateLimits };
   },
   generate: groqComplete,
 };
